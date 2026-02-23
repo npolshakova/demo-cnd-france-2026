@@ -87,9 +87,26 @@ kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.15.3/confi
 kubectl apply -f bootstrap/metallb-config.yaml
 ```
 
-## Step 3: Install Ingress Controller
+## Step 3: Install and Configure Keycloak
 
-To expose services like Keycloak outside the cluster, we need an ingress controller. We'll use the NGINX Ingress Controller.
+```sh
+helm upgrade --install keycloak bitnami/keycloak \
+  --namespace keycloak --create-namespace \
+  -f bootstrap/keycloak-values.yaml \
+  --wait
+```
+
+Keycloak is now installed with:
+- Admin credentials: `admin/admin`
+- PostgreSQL backend for persistence
+- Next step will enable ingress for external access at `https://keycloak.kind.cluster`
+- Proxy headers forwarding enabled for correct redirect URIs
+
+**Note:** This installation may take several minutes. Wait for all pods to be ready before proceeding.
+
+## Step 4: Install Ingress Controller
+
+To expose services like Keycloak outside the cluster, we need an ingress controller. We'll use the agentgateway.
 
 ```sh
 helm install \
@@ -99,49 +116,103 @@ helm install \
   --create-namespace \
   --set crds.enabled=true
 
-helm upgrade --install --wait --timeout 15m \
-  --namespace ingress-nginx --create-namespace \
-  --repo https://kubernetes.github.io/ingress-nginx \
-  ingress-nginx ingress-nginx \
-  --values - <<EOF
-defaultBackend:
-  enabled: true
+
+# Install Gateway API CRDs
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.1/standard-install.yaml
+
+# Install agentgateway CRDs
+helm upgrade -i agentgateway-crds \
+  oci://ghcr.io/kgateway-dev/charts/agentgateway-crds \
+  --create-namespace \
+  --namespace agentgateway-system \
+  --version v2.2.0-main \
+  --set controller.image.pullPolicy=Always
+
+# Install agentgateway controller
+helm upgrade -i agentgateway \
+  oci://ghcr.io/kgateway-dev/charts/agentgateway \
+  --namespace agentgateway-system \
+  --version v2.2.0 \
+  --set controller.image.pullPolicy=Always \
+  --set controller.extraEnv.KGW_ENABLE_GATEWAY_API_EXPERIMENTAL_FEATURES=true
+
+kubectl apply -f - <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ingress-gateway
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 8443
+    hostname: "*.kind.cluster"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: keycloak.kind.cluster-tls
+        namespace: keycloak
+        kind: Secret
+    allowedRoutes:
+      namespaces:
+        from: All
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: keycloak-route
+  namespace: keycloak
+spec:
+  hostnames:
+  - keycloak.kind.cluster
+  parentRefs:
+  - name: ingress-gateway
+    namespace: agentgateway-system
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: keycloak
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: keycloak-tls-grant
+  namespace: keycloak  # namespace of the Secret
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    namespace: agentgateway-system  # namespace of your Gateway
+  to:
+  - group: ""
+    kind: Secret
+    name: keycloak.kind.cluster-tls
 EOF
 ```
 
-This installs the NGINX Ingress Controller which will route external traffic to our Keycloak instance.
+This installs the agentgateway controller which will route external traffic to our Keycloak instance.
 
-## Step 4 (optional): Configure DNS Resolution
+## Step 5 (optional): Configure DNS Resolution
 
 Add the following entry to your `/etc/hosts` file to resolve the Keycloak hostname:
 
 ```sh
-NGINX_LB_IP=$(kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-sudo sed -i '/keycloak\.kind\.cluster/d' /etc/hosts && \
-echo "$NGINX_LB_IP keycloak.kind.cluster" | sudo tee -a /etc/hosts
+AGENTGW_IP=$(kubectl get gateway ingress-gateway \
+  -n agentgateway-system \
+  -o jsonpath='{.status.addresses[0].value}')
+
+# Remove existing entry (works on macOS and Linux)
+sudo sh -c "grep -v 'keycloak\.kind\.cluster' /etc/hosts > /etc/hosts.tmp && mv /etc/hosts.tmp /etc/hosts"
+
+# Add updated entry
+echo "$AGENTGW_IP keycloak.kind.cluster" | sudo tee -a /etc/hosts
 ```
-
-## Step 5: Install and Configure Keycloak
-
-```sh
-helm upgrade --install --wait --timeout 15m \
-  --namespace keycloak --create-namespace \
-  --repo https://charts.bitnami.com/bitnami keycloak keycloak \
-  -f keycloak-values.yaml
-```
-
-Keycloak is now installed with:
-- Admin credentials: `admin/admin`
-- PostgreSQL backend for persistence
-- Ingress enabled for external access at `https://keycloak.kind.cluster`
-- Proxy headers forwarding enabled for correct redirect URIs
-
-**Note:** This installation may take several minutes. Wait for all pods to be ready before proceeding.
-
-### Setup Keycloak with keycloak.tf
-
-This repo includes a `keycloak.tf` file that uses the [terraform-provider-keycloak](https://registry.terraform.io/providers/mrparkers/keycloak/latest/docs) to automate the creation of Keycloak users, groups, and OIDC clients.  
-You can review and customize `keycloak.tf` to match your environment, then run `terraform apply` to provision all required Keycloak resources for the demo.
 
 ## Step 6: Generate Keycloak SSL Certificates
 
@@ -186,6 +257,20 @@ kubectl create secret tls -n keycloak keycloak.kind.cluster-tls \
 These certificates enable HTTPS for the Keycloak ingress and are trusted by our Kind cluster since they're signed by the root CA we mounted earlier.
 
 ## Step 7: Configure K8s RBAC for Users and Groups
+
+### Setup Keycloak with keycloak.tf
+
+This repo includes a `keycloak.tf` file that uses the [terraform-provider-keycloak](https://registry.terraform.io/providers/mrparkers/keycloak/latest/docs) to automate the creation of Keycloak users, groups, and OIDC clients.  
+You can review and customize `keycloak.tf` to match your environment, then run `terraform apply` to provision all required Keycloak resources for the demo.
+
+
+```bash
+cd bootstrap
+
+terraform init
+
+terraform apply
+```
 
 Before setting up RBAC, you need to configure Keycloak with users and groups. Access the Keycloak admin console:
 

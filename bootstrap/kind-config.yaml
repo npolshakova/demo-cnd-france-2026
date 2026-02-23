@@ -3,9 +3,9 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
     extraMounts:
-      - hostPath: .ssl/root-ca.pem
-        containerPath: /etc/ca-certificates/keycloak/root-ca.pem
-        readOnly: true
+    - hostPath: /Users/ninapolshakova/kubeconEU2026/demo-cnd-france-2026/.ssl/root-ca.pem
+      containerPath: /etc/ca-certificates/keycloak/root-ca.pem
+      readOnly: true
   - role: worker
 kubeadmConfigPatches:
   - |
@@ -13,7 +13,7 @@ kubeadmConfigPatches:
     apiServer:
       extraArgs:
         oidc-client-id: kube
-        oidc-issuer-url: https://keycloak.kind.cluster/realms/master
+        oidc-issuer-url: https://keycloak.kind.cluster:8443/realms/master
         oidc-username-claim: email
         oidc-groups-claim: groups
         oidc-ca-file: /etc/ca-certificates/keycloak/root-ca.pem
