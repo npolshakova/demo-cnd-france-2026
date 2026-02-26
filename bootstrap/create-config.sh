@@ -1,7 +1,7 @@
-!/bin/sh
+#!/bin/sh
 
 kubectl_config(){
-  local ISSUER=https://keycloak.kind.cluster/realms/master
+  local ISSUER=https://keycloak.kind.cluster:8443/realms/master
   local ENDPOINT=$ISSUER/protocol/openid-connect/token
   local ID_TOKEN=$(curl -k -X POST $ENDPOINT \
     -d grant_type=password \

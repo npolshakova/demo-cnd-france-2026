@@ -7,16 +7,25 @@ auth:
   adminPassword: admin
   managementUser: manager
   managementPassword: manager
+
 proxyAddressForwarding: true
+
+# Disable ingress - use LoadBalancer instead (simpler, no NGINX needed)
 ingress:
+  enabled: false
+
+# Expose via LoadBalancer for external OIDC access (kubectl authentication)
+# AgentgatewayPolicy will use the internal ClusterIP service for MCP auth
+service:
+  type: LoadBalancer
+  ports:
+    http: 8080
+    https: 8443
+
+# Enable TLS for external access
+tls:
   enabled: true
-  ingressClassName: nginx
-  hostname: keycloak.kind.cluster
-  tls: true
-  extraTls:
-    - hosts:
-        - keycloak.kind.cluster
-      secretName: keycloak.kind.cluster-tls
+  existingSecret: keycloak-tls
 
 postgresql:
   image:

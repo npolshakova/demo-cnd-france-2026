@@ -11,7 +11,7 @@ provider "keycloak" {
   client_id                = "admin-cli"
   username                 = "admin"
   password                 = "admin"
-  url                      = "https://keycloak.kind.cluster"
+  url                      = "https://keycloak.kind.cluster:8443"
   tls_insecure_skip_verify = true
 }
 

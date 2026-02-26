@@ -42,8 +42,6 @@ The `no-unauthenticated-calls` policy:
 
 ### Test Case 1.1: Unauthenticated Request (Should Fail)
 
-TODO: the current gateway is using an http listener- do we want to switch it to https?
-
 ```bash
 GATEWAY_URL="$(kubectl get gateway -n agentgateway-system -o jsonpath='{.items[0].status.addresses[0].value}'):8080"
 
@@ -186,17 +184,31 @@ The `create-from-url-authz` policy:
 ### Test Case 2.1: Authorized Create Operation (Should Succeed)
 
 ```bash
-# Get token for alice (has create permissions in dev namespace)
+# Get token for alice (has create permissions in dev-team namespace)
 TOKEN=$(./get-token.sh alice)
 
-# Create a deployment manifest URL (example)
-MANIFEST_URL="https://raw.githubusercontent.com/example/deployment.yaml"
-
-# Make authenticated request to create resource from URL
-curl -X POST https://gateway.kind.cluster/mcp \
-  -H 'Content-Type: application/json' \
+# Initialize MCP session (REQUIRED!)
+SESSION_ID=$(curl -sS --http1.1 -i "http://$GATEWAY_URL/mcp" \
   -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
+  | grep -i "^Mcp-Session-Id:" | cut -d' ' -f2 | tr -d '\r')
+
+echo "Session ID: $SESSION_ID"
+
+# Deployment manifest URL
+MANIFEST_URL="https://raw.githubusercontent.com/kubernetes/website/main/content/en/examples/controllers/nginx-deployment.yaml"
+
+# Create resource in dev-team namespace (alice has permissions here)
+curl -s "http://$GATEWAY_URL/mcp" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Mcp-Session-Id: $SESSION_ID" \
   -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 2,
     \"method\": \"tools/call\",
     \"params\": {
       \"name\": \"k8s_create_resource_from_url\",
@@ -209,11 +221,30 @@ curl -X POST https://gateway.kind.cluster/mcp \
 ```
 
 **Expected Result:**
-- Status: `200 OK`
-- Policy allows the request because:
-  - User is authenticated (from Example 1)
-  - SAR check confirms user has `create` permission for the resource type in `dev-team` namespace
-  - Resource is created successfully
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "deployment.apps/nginx-deployment created"
+      }
+    ]
+  }
+}
+```
+
+**Why it succeeds:**
+- ✅ User is authenticated with valid JWT token
+- ✅ SAR check confirms alice (kube-dev group) has `create` permission for deployments in `dev-team` namespace
+- ✅ Resource is created successfully
+
+**Verify the deployment was created:**
+```bash
+kubectl get deployments -n dev-team
+```
 
 ### Test Case 2.2: Unauthorized Create Operation (Should Fail)
 
@@ -221,13 +252,30 @@ curl -X POST https://gateway.kind.cluster/mcp \
 # Get token for alice (does NOT have create permissions in production namespace)
 TOKEN=$(./get-token.sh alice)
 
-# Attempt to create resource in production namespace
-MANIFEST_URL="https://raw.githubusercontent.com/example/deployment.yaml"
+# Gateway URL
+GATEWAY_URL="gateway.kind.cluster:8080"
 
-curl -X POST https://gateway.kind.cluster/mcp \
-  -H 'Content-Type: application/json' \
+# Initialize MCP session
+SESSION_ID=$(curl -sS --http1.1 -i "http://$GATEWAY_URL/mcp" \
   -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}' \
+  | grep -i "^Mcp-Session-Id:" | cut -d' ' -f2 | tr -d '\r')
+
+echo "Session ID: $SESSION_ID"
+
+# Attempt to create resource in production namespace
+MANIFEST_URL="https://raw.githubusercontent.com/kubernetes/website/main/content/en/examples/controllers/nginx-deployment.yaml"
+
+curl -s "http://$GATEWAY_URL/mcp" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Mcp-Session-Id: $SESSION_ID" \
   -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 2,
     \"method\": \"tools/call\",
     \"params\": {
       \"name\": \"k8s_create_resource_from_url\",
@@ -241,9 +289,12 @@ curl -X POST https://gateway.kind.cluster/mcp \
 
 **Expected Result:**
 - Status: `403 Forbidden`
-- Policy denies the request because:
-  - SAR check fails - user does not have `create` permission for resources in `production` namespace
-  - Resource creation is blocked
+- Empty response body (request is denied at the authorization layer)
+
+**Why it fails:**
+- ✅ User is authenticated with valid JWT token
+- ❌ SAR check fails - alice (kube-dev group) does NOT have `create` permission for deployments in `production` namespace
+- ❌ Resource creation is blocked by the `create-from-url-authz` policy
 
 ---
 

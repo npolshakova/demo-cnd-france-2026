@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-RESPONSE=$(curl -sk -X POST https://keycloak.kind.cluster/realms/master/protocol/openid-connect/token \
+RESPONSE=$(curl -sk -X POST https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token \
   -H 'Content-Type: application/x-www-form-urlencoded' \
   -d 'grant_type=password' \
   -d 'client_id=mcp-inspector' \
