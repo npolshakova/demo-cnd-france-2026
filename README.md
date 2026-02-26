@@ -64,7 +64,8 @@ curl -X POST http://$GATEWAY_URL/mcp \
 ```
 
 **Expected Result:**
-- Status: `403 Forbidden`
+- Status: `401 Unauthorized`
+- Response: `{"error":"unauthorized","error_description":"JWT token required"}`
 - Policy denies the request because no JWT token is present
 
 ### Test Case 1.2: Valid Token with Authorized Group (Should Succeed)

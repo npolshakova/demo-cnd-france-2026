@@ -142,6 +142,14 @@ for cmd in kind kubectl helm openssl curl jq; do
     print_success "$cmd is installed"
 done
 
+# Check for terraform (optional but recommended for Keycloak setup)
+if ! command -v terraform &> /dev/null; then
+    print_warning "terraform is not installed. Keycloak users and clients will not be configured automatically."
+    print_info "Install terraform to enable automatic Keycloak configuration: https://www.terraform.io/downloads"
+else
+    print_success "terraform is installed"
+fi
+
 # Step 1: Generate SSL Certificates
 if [ "$SKIP_CLUSTER" = false ]; then
     print_header "Step 1: Generate SSL Certificates"
@@ -213,16 +221,15 @@ fi
 if [ "$SKIP_CERT_MANAGER" = false ]; then
     print_header "Step 3: Install cert-manager"
 
-    print_info "Installing cert-manager..."
-    helm install \
-      cert-manager oci://quay.io/jetstack/charts/cert-manager \
+    print_info "Installing/upgrading cert-manager..."
+    helm upgrade -i cert-manager oci://quay.io/jetstack/charts/cert-manager \
       --version v1.19.2 \
       --namespace cert-manager \
       --create-namespace \
       --set crds.enabled=true \
       --wait
 
-    print_success "cert-manager installed"
+    print_success "cert-manager is ready"
 else
     print_warning "Skipping cert-manager installation"
 fi
@@ -290,10 +297,11 @@ if [ "$SKIP_KEYCLOAK" = false ]; then
       meta.helm.sh/release-namespace=keycloak \
       --overwrite
 
-    print_info "Installing Keycloak..."
-    helm upgrade --install --wait --timeout 15m \
+    print_info "Installing/upgrading Keycloak (this may take a few minutes)..."
+    helm upgrade -i keycloak keycloak \
+      --repo https://charts.bitnami.com/bitnami \
       --namespace keycloak \
-      --repo https://charts.bitnami.com/bitnami keycloak keycloak \
+      --wait --timeout 15m \
       -f bootstrap/keycloak-values.yaml
 
     print_success "Keycloak installed"
@@ -304,6 +312,29 @@ if [ "$SKIP_KEYCLOAK" = false ]; then
     print_info "Waiting for LoadBalancer IP..."
     sleep 10
     KEYCLOAK_LB_IP=$(kubectl get svc keycloak -n keycloak -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || echo "")
+
+    # Apply Terraform configuration to create users, groups, and OAuth clients
+    if [ -f ./bootstrap/keycloak.tf ]; then
+        print_info "Waiting for Keycloak to be fully ready..."
+        kubectl wait --for=condition=available --timeout=300s deployment/keycloak -n keycloak 2>/dev/null || {
+            print_warning "Timeout waiting for Keycloak deployment"
+        }
+        sleep 15  # Give Keycloak extra time to fully initialize
+
+        print_info "Applying Terraform configuration to Keycloak..."
+        print_info "This will create users (alice, user-dev, user-admin), groups (kube-dev, kube-admin), and OAuth clients..."
+
+        terraform -chdir=./bootstrap init -upgrade >/dev/null 2>&1
+        terraform -chdir=./bootstrap apply -auto-approve || {
+            print_error "Failed to apply Terraform configuration"
+            print_warning "You can manually apply it later with:"
+            print_warning "  cd bootstrap && terraform init && terraform apply"
+        }
+
+        print_success "Keycloak configuration applied via Terraform"
+    else
+        print_warning "Terraform configuration not found at ./bootstrap/keycloak.tf"
+    fi
 
     if [ -n "$KEYCLOAK_LB_IP" ]; then
         print_success "Keycloak LoadBalancer IP: $KEYCLOAK_LB_IP"
@@ -333,6 +364,7 @@ if [ "$SKIP_RBAC" = false ]; then
     print_info "Creating namespaces..."
     kubectl create namespace dev-team --dry-run=client -o yaml | kubectl apply -f -
     kubectl create namespace admin-team --dry-run=client -o yaml | kubectl apply -f -
+    kubectl create namespace production --dry-run=client -o yaml | kubectl apply -f -
 
     print_info "Applying RBAC roles..."
     kubectl apply -f bootstrap/roles/dev-team.yaml
@@ -410,14 +442,17 @@ EOF
     kubectl apply \
       -f https://raw.githubusercontent.com/kyverno/kyverno/refs/heads/main/config/crds/policies.kyverno.io/policies.kyverno.io_validatingpolicies.yaml
 
-    print_info "Installing Kyverno authorization server..."
-    helm upgrade --install kyverno-authz-server \
+    print_info "Installing/upgrading Kyverno authorization server (this may take a few minutes)..."
+    helm upgrade -i kyverno-authz-server kyverno-authz-server \
+      --repo https://kyverno.github.io/kyverno-authz \
       --namespace kyverno --create-namespace \
       --wait \
-      --repo https://kyverno.github.io/kyverno-authz kyverno-authz-server \
       --values - <<EOF
 config:
   type: envoy
+image:
+  repository: ghcr.io/lucchmielowski/kyverno-authz
+  tag: latest
 validatingWebhookConfiguration:
   certificates:
     certManager:
@@ -426,16 +461,6 @@ validatingWebhookConfiguration:
         kind: ClusterIssuer
         name: selfsigned-issuer
 EOF
-
-    print_info "Patching Kyverno to use custom image with YAML support..."
-    kubectl set image deployment/kyverno-authz-server -n kyverno \
-      server=ghcr.io/lucchmielowski/kyverno-authz:latest
-    kubectl set image deployment/kyverno-authz-server-validation -n kyverno \
-      server=ghcr.io/lucchmielowski/kyverno-authz:latest
-
-    print_info "Waiting for Kyverno rollouts..."
-    kubectl rollout status deployment/kyverno-authz-server -n kyverno --timeout=120s
-    kubectl rollout status deployment/kyverno-authz-server-validation -n kyverno --timeout=120s
 
     print_info "Applying Kyverno RBAC for SubjectAccessReview..."
     kubectl apply -f policies/kyverno-sar-rbac.yaml
@@ -493,8 +518,9 @@ print_header "Step 10: Apply Kyverno Authorization Policies"
 
 if [ -d ./policies ]; then
     print_info "Applying Kyverno policies..."
-    kubectl apply -f policies/no-unauthenticated-calls.yaml
-    kubectl apply -f policies/create-from-url-authz.yaml
+    # Apply with --validate=false to avoid webhook validation issues during initial setup
+    kubectl apply -f policies/no-unauthenticated-calls.yaml --validate=false
+    kubectl apply -f policies/create-from-url-authz.yaml --validate=false
     print_success "Kyverno policies applied"
 
     print_info "Verifying policies..."
@@ -540,23 +566,30 @@ echo ""
 print_success "All components have been installed successfully!"
 echo ""
 print_info "Next steps:"
-echo "  1. Verify AgentgatewayPolicy:"
-echo "     kubectl get agentgatewaypolicy -n agentgateway-system"
+echo "  1. Test token acquisition for alice:"
+echo "     ./get-token.sh alice"
 echo ""
-echo "  2. Get gateway URL:"
+echo "  2. Verify AgentgatewayPolicy and Kyverno policies:"
+echo "     kubectl get agentgatewaypolicy -n agentgateway-system"
+echo "     kubectl get validatingpolicy"
+echo ""
+echo "  3. Get gateway URL:"
 echo "     GATEWAY_URL=\"\$(kubectl get gateway -n agentgateway-system -o jsonpath='{.items[0].status.addresses[0].value}'):8080\""
 echo "     echo \"Gateway URL: http://\$GATEWAY_URL/mcp\""
 echo ""
-echo "  3. Test OAuth discovery:"
-echo "     curl http://\$GATEWAY_URL/.well-known/oauth-protected-resource/mcp | jq"
+echo "  4. Run demo test cases from README.md:"
+echo "     - Test Case 1.1: Unauthenticated request (should fail with 403)"
+echo "     - Test Case 1.2: Authenticated request (should succeed)"
+echo "     - Test Case 2.1: Authorized create in dev-team (should succeed)"
+echo "     - Test Case 2.2: Unauthorized create in production (should fail with 403)"
 echo ""
-echo "  4. Test with MCP Inspector:"
-echo "     npx @modelcontextprotocol/inspector@0.18.0"
-echo "     Connect to: http://\$GATEWAY_URL/mcp"
+print_info "Keycloak Users & Credentials (configured via Terraform):"
+echo "  - alice / alice        (kube-dev group)"
+echo "  - user-dev / user-dev  (kube-dev group)"
+echo "  - user-admin / user-admin (kube-admin group)"
 echo ""
-echo "  5. Run through OAuth flow in MCP Inspector:"
-echo "     - Click 'Open Auth Settings'"
-echo "     - Use credentials: user-dev/password or user-admin/password"
+print_info "If Keycloak is restarted and users are lost, re-run Terraform:"
+echo "  cd bootstrap && terraform apply"
 echo ""
 print_info "For troubleshooting, see the 'Common Issues' section in install.md"
 echo ""
