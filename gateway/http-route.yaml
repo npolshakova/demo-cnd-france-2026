@@ -10,7 +10,83 @@ spec:
     - name: agentgateway-proxy
       namespace: agentgateway-system
   rules:
-    - backendRefs:
-        - name: mcp
-          group: agentgateway.dev
-          kind: AgentgatewayBackend
+  - matches:
+      - path:
+          type: Exact
+          value: /.well-known/oauth-authorization-server/mcp
+      - path:
+          type: Exact
+          value: /.well-known/oauth-authorization-server
+    filters:
+      - type: RequestHeaderModifier
+        requestHeaderModifier:
+          set:
+            - name: X-Forwarded-Proto
+              value: http
+            - name: X-Forwarded-Port
+              value: "8080"
+            - name: X-Forwarded-Host
+              value: gateway.kind.cluster:8080
+      - type: URLRewrite
+        urlRewrite:
+          path:
+            type: ReplaceFullPath
+            replaceFullPath: /realms/master/.well-known/oauth-authorization-server
+      - type: ResponseHeaderModifier
+        responseHeaderModifier:
+          remove:
+            - strict-transport-security
+    backendRefs:
+      - name: keycloak
+        namespace: keycloak
+        group: ""
+        kind: Service
+        port: 8443
+  - matches:
+      - path:
+          type: Exact
+          value: /.well-known/openid-configuration/mcp
+      - path:
+          type: Exact
+          value: /.well-known/openid-configuration
+    filters:
+      - type: RequestHeaderModifier
+        requestHeaderModifier:
+          set:
+            - name: X-Forwarded-Proto
+              value: http
+            - name: X-Forwarded-Port
+              value: "8080"
+            - name: X-Forwarded-Host
+              value: gateway.kind.cluster:8080
+      - type: URLRewrite
+        urlRewrite:
+          path:
+            type: ReplaceFullPath
+            replaceFullPath: /realms/master/.well-known/openid-configuration
+      - type: ResponseHeaderModifier
+        responseHeaderModifier:
+          remove:
+            - strict-transport-security
+    backendRefs:
+      - name: keycloak
+        namespace: keycloak
+        group: ""
+        kind: Service
+        port: 8443
+  - matches:
+      # MCP OAuth protected resource metadata
+      - path:
+          type: Exact
+          value: /.well-known/oauth-protected-resource
+      - path:
+          type: Exact
+          value: /.well-known/oauth-protected-resource/mcp
+      # Main MCP endpoint
+      - path:
+          type: PathPrefix
+          value: /mcp
+    backendRefs:
+      - name: mcp
+        group: agentgateway.dev
+        kind: AgentgatewayBackend

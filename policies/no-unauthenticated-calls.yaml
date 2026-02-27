@@ -8,20 +8,31 @@ spec:
     mode: Envoy
 
   variables:
+    # Check request method
+    - name: requestMethod
+      expression: object.attributes.request.http.method
     # Decode JWT token from user
     - name: jwks
       expression: jwks.Fetch("http://keycloak.keycloak.svc.cluster.local:8080/realms/master/protocol/openid-connect/certs")
+    - name: authHeader
+      expression: |
+        has(object.attributes.request.http.headers["authorization"]) ? object.attributes.request.http.headers["authorization"] : ""
     - name: jwtString
-      expression: object.attributes.request.http.headers["authorization"].split(" ")[1]
+      expression: |
+        variables.authHeader.startsWith("Bearer ") ? variables.authHeader.split(" ")[1] : ""
     - name: decodedJwt
-      expression: jwt.Decode(variables.jwtString, variables.jwks)
-    # Get user group from JWT token
-    - name: userGroup
-      expression: variables.decodedJwt.Claims["groups"][0]
+      expression: |
+        variables.jwtString != "" ? jwt.Decode(variables.jwtString, variables.jwks) : dyn({"Valid": false, "Claims": {"groups": []}})
+    - name: userGroups
+      expression: |
+        has(variables.decodedJwt.Claims["groups"]) ? variables.decodedJwt.Claims["groups"] : []
   validations:
-    # If valid JWT token and known user group, allow access
+    # Allow GET/OPTIONS requests without auth (OAuth metadata + CORS preflight)
+    # For all other methods, require valid JWT token and authorized group
     - expression: |
-        has(variables.jwtString) &&
-        variables.decodedJwt.Valid &&
-          variables.userGroup in ["kube-dev", "kube-admin"] ?
-            envoy.Allowed().Response() : envoy.Denied(401).Response()
+        (variables.requestMethod == "GET" || variables.requestMethod == "OPTIONS") ?
+          envoy.Allowed().Response() :
+          (variables.jwtString != "" &&
+           variables.decodedJwt.Valid &&
+           ("kube-dev" in variables.userGroups || "kube-admin" in variables.userGroups) ?
+             envoy.Allowed().Response() : envoy.Denied(401).Response())

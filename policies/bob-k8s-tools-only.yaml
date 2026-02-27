@@ -1,0 +1,40 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: bob-k8s-tools-only
+spec:
+  evaluation:
+    mode: Envoy
+  variables:
+    - name: mcpReq
+      expression: mcp.Parse(object.attributes.request.http.body)
+    - name: jwks
+      expression: jwks.Fetch("http://keycloak.keycloak.svc.cluster.local:8080/realms/master/protocol/openid-connect/certs")
+    - name: authHeader
+      expression: |
+        has(object.attributes.request.http.headers["authorization"]) ? object.attributes.request.http.headers["authorization"] : ""
+    - name: jwtString
+      expression: |
+        variables.authHeader.startsWith("Bearer ") ? variables.authHeader.split(" ")[1] : ""
+    - name: decodedJwt
+      expression: |
+        variables.jwtString != "" ? jwt.Decode(variables.jwtString, variables.jwks) : dyn({"Valid": false, "Claims": {}})
+    - name: username
+      expression: |
+        has(variables.decodedJwt.Claims["preferred_username"]) ?
+          variables.decodedJwt.Claims["preferred_username"] :
+          (has(variables.decodedJwt.Claims["email"]) ? variables.decodedJwt.Claims["email"].split("@")[0] : "")
+    - name: toolName
+      expression: |
+        variables.mcpReq.Method == mcp.ToolsCallMethod ? variables.mcpReq.ToolCall.Name : ""
+  matchConditions:
+    - name: isBobToolsCall
+      expression: |
+        variables.decodedJwt.Valid &&
+        variables.username == "bob" &&
+        variables.mcpReq.Method == mcp.ToolsCallMethod
+  validations:
+    - expression: |
+        variables.toolName.startsWith("k8s_") ?
+          envoy.Allowed().Response() :
+          envoy.Denied(403).Response()

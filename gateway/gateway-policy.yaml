@@ -4,10 +4,11 @@ metadata:
   name: ext-authz
   namespace: agentgateway-system
 spec:
+  # Target the HTTPRoute for traffic-level extAuth
   targetRefs:
-    - group: gateway.networking.k8s.io
+    - name: mcp
       kind: HTTPRoute
-      name: mcp
+      group: gateway.networking.k8s.io
   traffic:
     extAuth:
       backendRef:
@@ -17,6 +18,18 @@ spec:
       grpc: {}
       forwardBody:
         maxSize: 1024
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-authn
+  namespace: agentgateway-system
+spec:
+  # Target the MCP backend to apply this authentication policy
+  targetRefs:
+    - group: agentgateway.dev
+      kind: AgentgatewayBackend
+      name: mcp
   backend:
     mcp:
       authentication:
@@ -29,26 +42,85 @@ spec:
             name: keycloak
             kind: Service
             namespace: keycloak
-            port: 8080
+            port: 8443
           # Path to the JWKS endpoint on the issuer
           jwksPath: "/realms/master/protocol/openid-connect/certs"
         # Expected audience in JWT tokens
         audiences:
-        - http://localhost:8080/mcp
+        - http://gateway.kind.cluster:8080/mcp
         # Validation mode: Strict requires all claims to be valid
         mode: Strict
         # Identity provider type
         provider: Keycloak
         # MCP resource metadata for OAuth discovery
         resourceMetadata:
-          resourceMetadata:
-            # Resource identifier for this MCP server
-            resource: http://localhost:8080/mcp
-            # Scopes supported by this MCP server
-            scopesSupported:
-            - email
-            # Methods for providing bearer tokens
-            bearerMethodsSupported:
-            - header
-            - body
-            - query
+          # Resource identifier for this MCP server
+          resource: http://gateway.kind.cluster:8080/mcp
+          # Explicit OAuth server endpoints to avoid upstream metadata fetch issues.
+          authorizationServer: "https://keycloak.kind.cluster:8443/realms/master"
+          tokenEndpoint: "https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token"
+          # Scopes supported by this MCP server
+          scopesSupported:
+          - email
+          - openid
+          # Methods for providing bearer tokens
+          bearerMethodsSupported:
+          - header
+          - body
+          - query
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-cors
+  namespace: agentgateway-system
+spec:
+  # Target the HTTPRoute to apply CORS configuration
+  targetRefs:
+    - name: mcp
+      kind: HTTPRoute
+      group: gateway.networking.k8s.io
+  traffic:
+    # Enable CORS for browser-based MCP clients
+    cors:
+      allowOrigins:
+        - '*'
+      allowMethods:
+        - GET
+        - POST
+        - OPTIONS
+      allowHeaders:
+        - mcp-protocol-version
+        - content-type
+        - authorization
+        - origin
+      allowCredentials: false
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-oauth-metadata-rewrite
+  namespace: agentgateway-system
+spec:
+  targetRefs:
+    - name: mcp
+      kind: HTTPRoute
+      group: gateway.networking.k8s.io
+  traffic:
+    transformation:
+      response:
+        body: 'request.path.startsWith("/.well-known/oauth-authorization-server") || request.path == "/.well-known/openid-configuration" ? json(response.body).merge({"issuer":"https://keycloak.kind.cluster:8443/realms/master","authorization_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/auth","token_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token","registration_endpoint":"https://keycloak.kind.cluster:8443/realms/master/clients-registrations/openid-connect","jwks_uri":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/certs","device_authorization_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/auth/device","introspection_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token/introspect","revocation_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/revoke","userinfo_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/userinfo","end_session_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/logout","check_session_iframe":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/login-status-iframe.html","pushed_authorization_request_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/ext/par/request","backchannel_authentication_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/ext/ciba/auth","mtls_endpoint_aliases":{"token_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token","revocation_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/revoke","introspection_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/token/introspect","device_authorization_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/auth/device","registration_endpoint":"https://keycloak.kind.cluster:8443/realms/master/clients-registrations/openid-connect","userinfo_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/userinfo","pushed_authorization_request_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/ext/par/request","backchannel_authentication_endpoint":"https://keycloak.kind.cluster:8443/realms/master/protocol/openid-connect/ext/ciba/auth"}}) : response.body'
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: keycloak-upstream-tls
+  namespace: keycloak
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: keycloak
+  backend:
+    tls:
+      insecureSkipVerify: All

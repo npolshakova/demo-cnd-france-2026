@@ -22,6 +22,7 @@ locals {
     user-dev   = ["kube-dev"]
     user-admin = ["kube-admin"]
     alice      = ["kube-dev"]
+    bob        = []  # No authorized groups - will be denied
   }
 }
 # create groups
